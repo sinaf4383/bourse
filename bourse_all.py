@@ -56,6 +56,13 @@ R60_FLAG = 60.0            # بازده ۶۰ روز بیشتر از این: سه
 EXT50_FLAG = 20.0          # فاصله از میانگین ۵۰ روزه بیشتر از این (٪): کشیده
 PE_RATIO_FLAG = 1.5        # P/E بیشتر از این برابر میانه‌ی گروه: هشدار گرانی
 
+# --- دامنه‌ی نوسان روزانه ---
+# از شنبه ۵ دی ۱۴۰۵ دامنه‌ی نوسان سهام از ۳٪ به ۵٪ رسید. اگر دوباره عوض شد، فقط این عدد را عوض کنید.
+DAILY_LIMIT_PCT = 5.0
+LIMIT_CHANGE_DATE = "20261226"   # روز اجرای دامنه‌ی جدید (شنبه ۵ دی ۱۴۰۵)
+OLD_LIMIT_PCT = 3.0              # دامنه‌ی قبلی؛ برای داده‌ی تاریخی بک‌تست
+NEAR_LIMIT_MARGIN = 0.3          # «نزدیک سقف/کف» یعنی این‌قدر (٪) مانده به آن
+
 # --- بک‌تست میان‌مدت ---
 # هر کدام: (حداکثر روز نگهداری، "fixed" ثابت یا "trail" شناور، درصد حد ضرر)
 EXITS = [(20, "fixed", 8.0), (40, "trail", 12.0), (60, "trail", 15.0), (40, "fixed", 10.0)]
@@ -106,6 +113,16 @@ def mean(xs):
 def after_close():
     now = datetime.now()
     return now.hour * 60 + now.minute >= 12 * 60 + 45
+
+
+def limit_pct_for(date):
+    """دامنه‌ی نوسان روزانه در یک تاریخ (۳٪ تا ۲۶ دسامبر ۲۰۲۶، بعد از آن ۵٪).
+    برای دوره‌های قدیمی‌تر که دامنه‌ی دیگری داشتند فقط تقریب است."""
+    return DAILY_LIMIT_PCT if (not date or date >= LIMIT_CHANGE_DATE) else OLD_LIMIT_PCT
+
+
+def near_limit_pct(date=None):
+    return limit_pct_for(date) - NEAR_LIMIT_MARGIN
 
 
 def fetch(path, min_len):
@@ -291,7 +308,7 @@ def load_data(want_survivors):
             pl, py = fnum(r[7]), fnum(r[13])
             if pl <= 0 or py <= 0:
                 continue
-            if tval / 10 / 1e9 >= LONG["val"] * 0.5 and (pl / py - 1) * 100 < 2.7:
+            if tval / 10 / 1e9 >= LONG["val"] * 0.5 and (pl / py - 1) * 100 < near_limit_pct():
                 survivors.append((tval, code, sym, r))
         print(f"مرحله ۲: {len(survivors)} نماد از پیش‌فیلتر امروز رد شد")
 
@@ -757,7 +774,7 @@ def run_pick(hist, market, clients, breadth, series):
         if h[-1]["date"] != latest:
             continue
         f = features_long(h, len(h) - 1)
-        if not f or not passes_long(f, LONG) or f["chg"] >= 2.7:
+        if not f or not passes_long(f, LONG) or f["chg"] >= near_limit_pct(latest):
             continue
         price = h[-1]["close"]
         ext50 = (price / f["ma50"] - 1) * 100
@@ -880,7 +897,7 @@ def stock_trades(h, breadth, use_filter, step=1, min_gap=0):
             continue
         if use_filter:
             f = features_long(h, i)
-            if not f or not passes_long(f, LONG) or f["chg"] >= 2.7:
+            if not f or not passes_long(f, LONG) or f["chg"] >= near_limit_pct(h[i]["date"]):
                 continue
             b = breadth.get(h[i]["date"])
             if REGIME_MIN_BREADTH and (b is None or b < REGIME_MIN_BREADTH):
@@ -888,7 +905,7 @@ def stock_trades(h, breadth, use_filter, step=1, min_gap=0):
             if i - last_i < min_gap:
                 continue
         e, entry_p = i + 1, h[i + 1]["open"]
-        if entry_p >= h[i]["close"] * 1.028:
+        if entry_p >= h[i]["close"] * (1 + (limit_pct_for(h[i]["date"]) - 0.2) / 100):
             continue
         o = outcome_long(h, e, entry_p, hold, mode, pct, allow_open=True)
         if not o:
@@ -932,7 +949,8 @@ def run_stock_backtest(hist, breadth, market, sym):
             (f"بازده ۲۰ روز ≤ {LONG['r20max']:g}٪", f["r20"] <= LONG["r20max"], f"{f['r20']:+.0f}٪"),
             (f"بازار ≥ {REGIME_MIN_BREADTH:g}٪ بالای میانگین ۱۰ روزه",
              b is not None and b >= REGIME_MIN_BREADTH, f"{b:.0f}٪" if b is not None else "نامشخص"),
-            ("امروز کمتر از ۲.۷٪ رشد (قابل خرید)", f["chg"] < 2.7, f"{f['chg']:+.1f}٪"),
+            (f"امروز کمتر از {near_limit_pct(h[-1]['date']):.1f}٪ رشد (قابل خرید)",
+             f["chg"] < near_limit_pct(h[-1]["date"]), f"{f['chg']:+.1f}٪"),
         ]
         for label, ok, val in rows:
             if not LONG["trend"] and "میانگین ۵۰ روزه" in label:
@@ -1000,6 +1018,7 @@ def run_watch(hist, market, clients, breadth, series):
         print("  🔥", hot_msg)
 
     up = down = flat = lim_up = lim_dn = 0
+    near_lim = near_limit_pct(d) / 100
     tot_val = real_net = buy_legal = buy_all = sell_legal = sell_all = 0.0
     flows = []
     for r in rows:
@@ -1013,9 +1032,9 @@ def run_watch(hist, market, clients, breadth, series):
             down += 1
         else:
             flat += 1
-        if ch >= 0.027:
+        if ch >= near_lim:
             lim_up += 1
-        if ch <= -0.027:
+        if ch <= -near_lim:
             lim_dn += 1
         tot_val += tv
         c = clients.get(r[0])
@@ -1030,7 +1049,8 @@ def run_watch(hist, market, clients, breadth, series):
             flows.append((net, fa(r[2])))
     print("\n۲) آخرین جلسه (همه‌ی سهام)")
     print(f"  مثبت {up} | منفی {down} | بدون تغییر {flat}")
-    print(f"  رشد ۲.۷٪ یا بیشتر (نزدیک سقف/صف خرید احتمالی) {lim_up} | افت ۲.۷٪ یا بیشتر {lim_dn}")
+    print(f"  رشد {near_lim * 100:.1f}٪ یا بیشتر (نزدیک سقف/صف خرید احتمالی) {lim_up} | "
+          f"افت {near_lim * 100:.1f}٪ یا بیشتر {lim_dn}")
     print(f"  ارزش معاملات سهام: {tot_val / 1e13:.1f} همت")
     print(f"  پول حقیقی خالص: {real_net / 1e13:+.1f} همت ({'ورود' if real_net > 0 else 'خروج'})")
     if buy_all and sell_all:
@@ -1155,7 +1175,7 @@ def live_summary(market):
             if e is None:
                 continue
             entry_p = h[e]["open"]
-            if ref and entry_p >= ref * 1.028:
+            if ref and entry_p >= ref * (1 + (limit_pct_for(h[e]["date"]) - 0.2) / 100):
                 res = ("gap", entry_p)
                 break
             o = outcome_long(h, e, entry_p, hold, mode, pct, allow_open=True)
@@ -1227,7 +1247,7 @@ def build_rows_long(hist, breadth, sector_of=None, strong=None):
             if not f:
                 continue
             e, entry_p = i + 1, h[i + 1]["open"]
-            if entry_p >= h[i]["close"] * 1.028:
+            if entry_p >= h[i]["close"] * (1 + (limit_pct_for(h[i]["date"]) - 0.2) / 100):
                 continue
             outs = {}
             for k, (hold, mode, pct) in enumerate(EXITS):
